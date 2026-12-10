@@ -85,9 +85,12 @@ def kincore_harmonized_dict(tmp_path_factory):
     root_tmp = tmp_path_factory.getbasetemp().parent
     lock_file = root_tmp / "kincore_extract.lock"
 
-    with FileLock(str(lock_file)), pytest.MonkeyPatch.context() as mp:
-        mp.setattr(kincore, "MMCIF2Dict", lambda handle: {})
-        return kincore.harmonize_kincore_fasta_cif()
+    try:
+        with FileLock(str(lock_file)), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(kincore, "MMCIF2Dict", lambda handle: {})
+            return kincore.harmonize_kincore_fasta_cif()
+    except requests.RequestException as error:
+        pytest.skip(f"KinCoRe data source is unavailable: {error}")
 
 
 @pytest.fixture(scope="session")

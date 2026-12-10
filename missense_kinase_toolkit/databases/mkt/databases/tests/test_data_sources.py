@@ -1,4 +1,5 @@
 import pytest
+import requests
 from mkt.databases.kincore import DICT_SEQ_SOURCE, DICT_STRUCTURE_SOURCE
 from mkt.databases.msa import MSA_SOURCE
 from mkt.databases.superpose import REFERENCE_SOURCE
@@ -35,7 +36,10 @@ def test_source_files_match_packaged_manifest():
         # sources without a URL must already be present locally
         if source.url is None and source.sha256() is None:
             continue
-        source.resolve()
+        try:
+            source.resolve()
+        except requests.RequestException as error:
+            pytest.skip(f"Could not resolve {source.name}: {error}")
         str_sha = source.sha256()
         if str_sha not in dict_name2sha[source.name]:
             list_problems.append(
