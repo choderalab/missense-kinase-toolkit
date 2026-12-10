@@ -288,6 +288,37 @@ class TestReviewStatus:
 
         assert obj.review_status == expected
 
+    @pytest.mark.parametrize(
+        "bool_variant_exist, expected",
+        [
+            (False, OncoKBReviewStatus.alteration_not_reviewed),
+            (True, OncoKBReviewStatus.reviewed),
+        ],
+    )
+    def test_hotspot_rule_is_not_a_review(
+        self, stub_query, bool_variant_exist, expected
+    ):
+        # OncoKB calls any uncurated substitution at a hotspot likely oncogenic,
+        # without the "not specifically reviewed" phrase; a curated allele there is
+        dict_json = _annotated_json()
+        dict_json.update(
+            {
+                "variantSummary": "The FGFR1 N577K mutation has been identified as a "
+                "statistically significant hotspot and is likely to be oncogenic.",
+                "hotspot": True,
+                "variantExist": bool_variant_exist,
+            }
+        )
+        stub_query(dict_json)
+
+        obj = OncoKBGenomicChange(
+            genomic_location="8,38274849,38274849,G,C", verbose=False
+        )
+
+        assert obj.hotspot is True
+        assert obj.review_status == expected
+        assert obj.oncogenic == "Likely Oncogenic"
+
 
 class _FakeResponse:
     def __init__(self, status_code, dict_json=None):

@@ -111,6 +111,9 @@ class OncoKB(APIKeyRESTAPIClient, ABC):
     allele_exist: bool | None = field(init=False, default=None)
     """OncoKB's ``alleleExist``: for a position-only query (e.g. ``S251``), whether
     any allele at that position is curated."""
+    hotspot: bool | None = field(init=False, default=None)
+    """OncoKB's ``hotspot``: whether the alteration is at a recurrent mutation
+    hotspot."""
     data_version: str | None = field(init=False, default=None)
     """OncoKB data version the answer was taken from (e.g. ``v7.7``)."""
     list_error: list[str] | None = field(init=False, default=None)
@@ -176,7 +179,8 @@ class OncoKB(APIKeyRESTAPIClient, ABC):
         bool_gene_exists : bool
             The response's ``geneExist``.
         bool_variant_reviewed : bool
-            Whether ``variantSummary`` lacks "has not specifically been reviewed".
+            Whether the answer is curated, not inferred (see
+            :meth:`is_variant_reviewed`).
 
         Returns
         -------
@@ -189,6 +193,34 @@ class OncoKB(APIKeyRESTAPIClient, ABC):
             return OncoKBReviewStatus.alteration_not_reviewed
         return OncoKBReviewStatus.reviewed
 
+    @staticmethod
+    def is_variant_reviewed(
+        str_summary: str, bool_hotspot: bool | None, bool_variant_exist: bool | None
+    ) -> bool:
+        """Whether an answer is curated rather than inferred.
+
+        Parameters
+        ----------
+        str_summary : str
+            The response's ``variantSummary``.
+        bool_hotspot : bool | None
+            The response's ``hotspot``.
+        bool_variant_exist : bool | None
+            The response's ``variantExist``.
+
+        Returns
+        -------
+        bool
+            False if inferred from another alteration at the residue ("has not
+            specifically been reviewed") or from OncoKB's hotspot rule (a hotspot
+            whose alteration is not curated); True otherwise.
+        """
+        bool_residue_inferred = "has not specifically been reviewed" in str_summary
+        # e.g. "EGFR L858K ... has been identified as a statistically significant
+        # hotspot and is likely to be oncogenic"
+        bool_hotspot_inferred = bool_hotspot is True and bool_variant_exist is False
+        return not (bool_residue_inferred or bool_hotspot_inferred)
+
     def annotate_response(self) -> None:
         """Classify a variant answer and parse its annotation fields.
 
@@ -198,21 +230,23 @@ class OncoKB(APIKeyRESTAPIClient, ABC):
         not specifically reviewed still carries its answer -- ``Unknown``, or a call
         inferred from another alteration at the residue (e.g. "MAP2K4 S251N is known
         to be oncogenic, and therefore MAP2K4 S251R is considered likely
-        oncogenic") -- and :attr:`review_status` keeps the two apart.
+        oncogenic") or from OncoKB's hotspot rule -- and :attr:`review_status` keeps
+        curated and inferred answers apart.
         """
         json_data = self._json
         gene_exists = json_data.get("geneExist", False)
         self.variant_summary = json_data.get("variantSummary", "")
         self.variant_exist = json_data.get("variantExist", None)
         self.allele_exist = json_data.get("alleleExist", None)
+        self.hotspot = json_data.get("hotspot", None)
         self.data_version = json_data.get("dataVersion", None)
         self.list_error = (
             None
             if "errors" not in json_data
             else [i.get("type") for i in json_data["errors"] or []]
         )
-        variant_reviewed = "has not specifically been reviewed" not in (
-            self.variant_summary
+        variant_reviewed = self.is_variant_reviewed(
+            self.variant_summary, self.hotspot, self.variant_exist
         )
         self.review_status = self.return_review_status(gene_exists, variant_reviewed)
 
