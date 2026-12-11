@@ -1,7 +1,7 @@
 """cBioPortal API client and extraction of missense kinase mutations, treatments, and panels.
 
 Builds on :class:`cBioPortal`/:class:`cBioPortalQuery` to pull study, mutation,
-treatment, and gene-panel data; :class:`KinaseMissenseMutations` extracts missense
+copy-number (:class:`CopyNumberAlteration`), treatment, and gene-panel data; :class:`KinaseMissenseMutations` extracts missense
 mutations restricted to kinase genes, reconciled onto canonical UniProt coordinates and
 named by the kinase domain that contains them.
 """
@@ -55,6 +55,15 @@ survives the response (e.g. an unparseable Swagger spec)."""
 FLOAT_CLIENT_BACKOFF = 2.0
 """float: seconds to wait before the second client-construction attempt, doubling
 thereafter."""
+
+DICT_CNA_ALTERATION = {
+    -2: "HOMDEL",
+    -1: "HETLOSS",
+    0: "DIPLOID",
+    1: "GAIN",
+    2: "AMP",
+}
+"""dict[int, str]: cBioPortal discrete copy-number call to its event type."""
 
 
 @dataclass
@@ -379,7 +388,85 @@ class StudyData(cBioPortalQuery):
 
 
 @dataclass
-class Mutations(StudyData):
+class SampleStudyData(StudyData):
+    """Class to get study data optionally restricted to a list of sample IDs."""
+
+    list_sample_ids: list[str] | None = field(default=None, kw_only=True)
+    """Sample IDs to restrict the fetch to; None fetches all samples in the study,
+        by default None."""
+    _dict_sample2patient: dict[str, str] | None = field(init=False, default=None)
+    """Requested sample IDs found in the study mapped to their patient IDs;
+        None if not checked (post-init)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+
+    def check_sample_ids(self) -> list[str] | None:
+        """Return the requested sample IDs found in the study.
+
+        Warns about any requested sample IDs missing from the study; if the lookup
+        itself fails, warns and returns the requested IDs unchecked.
+
+        Returns
+        -------
+        list[str] | None
+            Requested sample IDs found in the study; None if ``list_sample_ids``
+            is None
+
+        Raises
+        ------
+        ValueError
+            If none of the requested sample IDs are found in the study
+        """
+        if self.list_sample_ids is None:
+            return None
+        list_unique = list(dict.fromkeys(self.list_sample_ids))
+        try:
+            samples = self._cbioportal.Samples.fetchSamplesUsingPOST(
+                sampleFilter={
+                    "sampleIdentifiers": [
+                        {"studyId": self.study_id, "sampleId": sample_id}
+                        for sample_id in list_unique
+                    ]
+                },
+                projection="SUMMARY",
+            ).result()
+        except Exception as e:
+            logger.warning(
+                f"Error checking sample IDs in study {self.study_id}: {e}\n"
+                "Querying the requested sample IDs unchecked."
+            )
+            return list_unique
+        self._dict_sample2patient = {s.sampleId: s.patientId for s in samples}
+        list_missing = [i for i in list_unique if i not in self._dict_sample2patient]
+        if len(list_missing) == len(list_unique):
+            raise ValueError(
+                f"None of the {len(list_unique)} sample IDs found in study {self.study_id}."
+            )
+        if list_missing:
+            logger.warning(
+                f"{len(list_missing)} of {len(list_unique)} sample IDs not found in "
+                f"study {self.study_id}: {', '.join(list_missing)}"
+            )
+        return [i for i in list_unique if i in self._dict_sample2patient]
+
+    def return_sample_filter(self) -> dict:
+        """Return a molecular-profile filter for the requested samples.
+
+        Returns
+        -------
+        dict
+            ``{"sampleIds": [...]}`` for the requested sample IDs found in the study,
+            or ``{"sampleListId": "{study_id}_all"}`` if ``list_sample_ids`` is None
+        """
+        list_ids = self.check_sample_ids()
+        if list_ids is None:
+            return {"sampleListId": f"{self.study_id}_all"}
+        return {"sampleIds": list_ids}
+
+
+@dataclass
+class Mutations(SampleStudyData):
     """Class to get mutations from a cBioPortal study."""
 
     def __post_init__(self):
@@ -396,11 +483,12 @@ class Mutations(StudyData):
                 objects if successful, otherwise None.
 
         """
+        mutation_filter = self.return_sample_filter()
         try:
             # use POST endpoint since GET now requires entrezGeneId
             muts = self._cbioportal.Mutations.fetchMutationsInMolecularProfileUsingPOST(
                 molecularProfileId=f"{self.study_id}_mutations",
-                mutationFilter={"sampleListId": f"{self.study_id}_all"},
+                mutationFilter=mutation_filter,
                 projection="DETAILED",
             ).result()
         except Exception as e:
@@ -410,15 +498,14 @@ class Mutations(StudyData):
 
 
 @dataclass
-class StructuralVariant(StudyData):
+class StructuralVariant(SampleStudyData):
     """Class to get structural variants (gene fusions) from a cBioPortal study.
 
     Fetches from the ``{study_id}_structural_variants`` molecular profile via the
     cBioPortal ``StructuralVariants`` POST endpoint. Pass ``list_entrez`` to restrict
-    to specific genes (e.g. FGFR2 / FGFR3 for fusion candidacy) — cBioPortal's
-    ``StructuralVariantFilter`` requires either ``entrezGeneIds`` or
-    ``sampleMolecularIdentifiers``, so a gene filter is the efficient path; leave it
-    ``None`` only if the study is small.
+    to specific genes (e.g. FGFR2 / FGFR3 for fusion candidacy) and/or
+    ``list_sample_ids`` to restrict to specific samples; leave both ``None`` only if
+    the study is small.
     """
 
     list_entrez: list[int] | None = None
@@ -443,9 +530,17 @@ class StructuralVariant(StudyData):
             cBioPortal structural variants as a list of dicts if successful,
             otherwise None.
         """
-        sv_filter: dict = {
-            "molecularProfileIds": [f"{self.study_id}_structural_variants"],
-        }
+        str_profile = f"{self.study_id}_structural_variants"
+        list_ids = self.check_sample_ids()
+        if list_ids is None:
+            sv_filter: dict = {"molecularProfileIds": [str_profile]}
+        else:
+            sv_filter = {
+                "sampleMolecularIdentifiers": [
+                    {"molecularProfileId": str_profile, "sampleId": sample_id}
+                    for sample_id in list_ids
+                ]
+            }
         if self.list_entrez is not None:
             sv_filter["entrezGeneIds"] = self.list_entrez
         token = maybe_get_cbioportal_token()
@@ -484,6 +579,62 @@ class StructuralVariant(StudyData):
         except Exception as e:
             logger.error(f"Error converting structural variants to DataFrame: {e}")
             return None
+
+
+@dataclass
+class CopyNumberAlteration(SampleStudyData):
+    """Class to get discrete copy-number alterations from a cBioPortal study."""
+
+    str_event_type: str = "HOMDEL_AND_AMP"
+    """Event type to fetch (ALL, AMP, DIPLOID, GAIN, HETLOSS, HOMDEL, or
+        HOMDEL_AND_AMP), by default "HOMDEL_AND_AMP"."""
+    list_entrez: list[int] | None = None
+    """Entrez gene IDs to restrict the fetch to; None fetches all genes,
+        by default None."""
+
+    def __post_init__(self):
+        """Post-initialization to get copy-number alterations from cBioPortal."""
+        super().__post_init__()
+
+    def query_sub_api(self) -> list | None:
+        """Get discrete copy-number alteration cBioPortal data.
+
+        Returns
+        -------
+        list | None
+            cBioPortal data as list of Abstract Base Classes
+                objects if successful, otherwise None.
+
+        """
+        cna_filter = self.return_sample_filter()
+        if self.list_entrez is not None:
+            cna_filter["entrezGeneIds"] = self.list_entrez
+        try:
+            cnas = self._cbioportal.Discrete_Copy_Number_Alterations.fetchDiscreteCopyNumbersInMolecularProfileUsingPOST(
+                molecularProfileId=f"{self.study_id}_cna",
+                discreteCopyNumberFilter=cna_filter,
+                discreteCopyNumberEventType=self.str_event_type,
+                projection="DETAILED",
+            ).result()
+        except Exception as e:
+            logger.error(
+                f"Error retrieving copy-number alterations for study {self.study_id}: {e}"
+            )
+            cnas = None
+        return cnas
+
+    def convert_api_query_to_dataframe(self) -> pd.DataFrame | None:
+        """Convert API query to a dataframe with an ``alterationType`` column.
+
+        Returns
+        -------
+        pd.DataFrame | None
+            DataFrame of copy-number alterations if successful, otherwise None.
+        """
+        df = super().convert_api_query_to_dataframe()
+        if df is not None and "alteration" in df.columns:
+            df["alterationType"] = df["alteration"].map(DICT_CNA_ALTERATION)
+        return df
 
 
 def apply_gene_replacements(
@@ -1600,7 +1751,7 @@ class KinaseMissenseMutations(Mutations):
 
 
 @dataclass
-class Treatment(StudyData):
+class Treatment(SampleStudyData):
     """Class to get treatment information from a cBioPortal study."""
 
     list_col_explode: list[str] | None = field(default_factory=lambda: ["samples"])
@@ -1621,10 +1772,21 @@ class Treatment(StudyData):
                 objects if successful, otherwise None.
 
         """
+        list_ids = self.check_sample_ids()
+        if list_ids is None:
+            study_view_filter: dict = {"studyIds": [self.study_id]}
+        else:
+            study_view_filter = {
+                "sampleIdentifiers": [
+                    {"studyId": self.study_id, "sampleId": sample_id}
+                    for sample_id in list_ids
+                ]
+            }
+        study_view_filter["tiersBooleanMap"] = {}
         try:
             # TODO: add incremental error handling beyond missing study
             treatment = self._cbioportal.Treatments.getAllSampleTreatmentsUsingPOST(
-                studyViewFilter={"studyIds": [self.study_id], "tiersBooleanMap": {}}
+                studyViewFilter=study_view_filter
             ).result()
         except Exception as e:
             logger.error(f"Error retrieving treatments for study {self.study_id}: {e}")
@@ -1633,7 +1795,7 @@ class Treatment(StudyData):
 
 
 @dataclass(kw_only=True)
-class Clinical(StudyData):
+class Clinical(SampleStudyData):
     """Class to get clinical information from a cBioPortal study."""
 
     bool_sample: bool
@@ -1646,30 +1808,46 @@ class Clinical(StudyData):
     def query_sub_api(self) -> list | None:
         """Get clinical info cBioPortal data.
 
+        With ``list_sample_ids``, patient-level data is fetched for the patients of
+        the requested samples.
+
         Returns
         -------
         list | None
             cBioPortal data as list of Abstract Base Classes
                 objects if successful, otherwise None.
-        bool_sample : bool
-            If True, return sample-level clinical data; if False, return patient-level clinical data
 
         """
+        str_type = "SAMPLE" if self.bool_sample else "PATIENT"
+        list_ids = self.check_sample_ids()
+        if list_ids is not None and not self.bool_sample:
+            if self._dict_sample2patient is None:
+                logger.error(
+                    f"Patients of the requested samples in study {self.study_id} "
+                    "could not be looked up."
+                )
+                return None
+            list_ids = list(
+                dict.fromkeys(self._dict_sample2patient[i] for i in list_ids)
+            )
         try:
-            if self.bool_sample:
+            if list_ids is None:
                 clinical = (
                     self._cbioportal.Clinical_Data.getAllClinicalDataInStudyUsingGET(
                         studyId=self.study_id,
-                        clinicalDataType="SAMPLE",
+                        clinicalDataType=str_type,
                     ).result()
                 )
             else:
-                clinical = (
-                    self._cbioportal.Clinical_Data.getAllClinicalDataInStudyUsingGET(
-                        studyId=self.study_id,
-                        clinicalDataType="PATIENT",
-                    ).result()
-                )
+                clinical = self._cbioportal.Clinical_Data.fetchClinicalDataUsingPOST(
+                    clinicalDataType=str_type,
+                    clinicalDataMultiStudyFilter={
+                        "identifiers": [
+                            {"entityId": entity_id, "studyId": self.study_id}
+                            for entity_id in list_ids
+                        ]
+                    },
+                ).result()
         except Exception as e:
             logger.error(
                 f"Error retrieving clinical data for study {self.study_id}: {e}"

@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -31,6 +32,105 @@ def mutations_instance():
     if instance._df is None:
         pytest.skip("cBioPortal unavailable; skipping live mutation tests")
     return instance
+
+
+LIST_CNA_ENTREZ = [1029, 2064]
+"""list[int]: Entrez gene IDs for CDKN2A and ERBB2 (frequent deep deletion and
+    amplification, respectively)."""
+
+
+@pytest.fixture(scope="module")
+def cna_instance():
+    """Query MSK-IMPACT 2017 CDKN2A and ERBB2 deep deletions and amplifications once."""
+    config.set_cbioportal_instance("www.cbioportal.org")
+    config.set_output_dir(".")
+    instance = cbioportal.CopyNumberAlteration(
+        study_id="msk_impact_2017", list_entrez=LIST_CNA_ENTREZ
+    )
+    # transient cBioPortal outages leave _df as None; skip rather than fail
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live copy-number tests")
+    return instance
+
+
+@pytest.fixture(scope="module")
+def cna_sample_instance(cna_instance):
+    """Query copy-number alterations for a few samples from ``cna_instance`` once."""
+    list_sample_ids = cna_instance._df["sampleId"].drop_duplicates()[:5].tolist()
+    instance = cbioportal.CopyNumberAlteration(
+        study_id="msk_impact_2017", list_sample_ids=list_sample_ids
+    )
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live copy-number tests")
+    return instance, list_sample_ids
+
+
+STR_MISSING_SAMPLE = "P-0000000-T99-IM0"
+"""str: Sample ID absent from every study."""
+
+
+@pytest.fixture(scope="module")
+def list_sample_ids(mutations_instance):
+    """Return a few MSK-IMPACT 2017 sample IDs with mutations."""
+    return mutations_instance._df["sampleId"].drop_duplicates()[:5].tolist()
+
+
+@pytest.fixture(scope="module")
+def mutations_sample_instance(list_sample_ids):
+    """Query mutations for a few samples plus one missing sample ID once."""
+    instance = cbioportal.Mutations(
+        study_id="msk_impact_2017",
+        list_sample_ids=list_sample_ids + [STR_MISSING_SAMPLE],
+    )
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    return instance
+
+
+@pytest.fixture(scope="module")
+def sv_sample_instance():
+    """Query structural variants for a few samples with an ALK rearrangement once."""
+    config.set_cbioportal_instance("www.cbioportal.org")
+    config.set_output_dir(".")
+    sv_alk = cbioportal.StructuralVariant(study_id="msk_impact_2017", list_entrez=[238])
+    if sv_alk._df is None or sv_alk._df.empty:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    list_ids = sv_alk._df["sampleId"].drop_duplicates()[:3].tolist()
+    instance = cbioportal.StructuralVariant(
+        study_id="msk_impact_2017", list_sample_ids=list_ids
+    )
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    return instance, list_ids
+
+
+@pytest.fixture(scope="module")
+def clinical_sample_instances(list_sample_ids):
+    """Query sample- and patient-level clinical data for a few samples once."""
+    sample = cbioportal.ClinicalSample(
+        study_id="msk_impact_2017", list_sample_ids=list_sample_ids
+    )
+    patient = cbioportal.ClinicalPatient(
+        study_id="msk_impact_2017", list_sample_ids=list_sample_ids
+    )
+    if sample._df is None or patient._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    return sample, patient
+
+
+@pytest.fixture(scope="module")
+def treatment_sample_instance():
+    """Query LGG UCSF 2014 treatments for the whole study and a few samples once."""
+    config.set_cbioportal_instance("www.cbioportal.org")
+    config.set_output_dir(".")
+    treatment_all = cbioportal.Treatment(study_id="lgg_ucsf_2014")
+    if treatment_all._df is None or treatment_all._df.empty:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    list_ids = treatment_all._df["samples_sampleId"].drop_duplicates()[:3].tolist()
+    instance = cbioportal.Treatment(study_id="lgg_ucsf_2014", list_sample_ids=list_ids)
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    return treatment_all, instance, list_ids
 
 
 @pytest.fixture(scope="module")
@@ -87,6 +187,59 @@ class TestMutations:
 
 
 @pytest.mark.network
+class TestCopyNumberAlteration:
+    def test_entity_id_value(self, cna_instance):
+        assert cna_instance.get_entity_id() == "msk_impact_2017"
+
+    def test_genes_restricted(self, cna_instance):
+        assert set(cna_instance._df["gene_hugoGeneSymbol"]) == {"CDKN2A", "ERBB2"}
+
+    def test_event_types(self, cna_instance):
+        # default event type returns only deep deletions and amplifications
+        assert set(cna_instance._df["alterationType"]) == {"HOMDEL", "AMP"}
+
+    def test_alteration_type_matches_call(self, cna_instance):
+        df = cna_instance._df
+        assert (
+            df["alteration"].map(cbioportal.DICT_CNA_ALTERATION) == df["alterationType"]
+        ).all()
+
+    def test_samples_restricted(self, cna_sample_instance):
+        instance, list_sample_ids = cna_sample_instance
+        assert set(instance._df["sampleId"]) == set(list_sample_ids)
+
+
+@pytest.mark.network
+class TestSampleFilter:
+    def test_mutations_restricted(self, mutations_sample_instance, list_sample_ids):
+        assert set(mutations_sample_instance._df["sampleId"]) == set(list_sample_ids)
+
+    def test_missing_sample_dropped(self, mutations_sample_instance):
+        dict_found = mutations_sample_instance._dict_sample2patient
+        assert STR_MISSING_SAMPLE not in dict_found
+
+    def test_structural_variants_restricted(self, sv_sample_instance):
+        instance, list_ids = sv_sample_instance
+        assert set(instance._df["sampleId"]) == set(list_ids)
+
+    def test_clinical_sample_restricted(
+        self, clinical_sample_instances, list_sample_ids
+    ):
+        sample, _ = clinical_sample_instances
+        assert set(sample._df["sampleId"]) == set(list_sample_ids)
+
+    def test_clinical_patient_restricted(self, clinical_sample_instances):
+        _, patient = clinical_sample_instances
+        set_patients = set(patient._dict_sample2patient.values())
+        assert set(patient._df["patientId"]) == set_patients
+
+    def test_treatment_restricted(self, treatment_sample_instance):
+        treatment_all, instance, list_ids = treatment_sample_instance
+        assert set(instance._df["samples_sampleId"]) == set(list_ids)
+        assert instance._df.shape[0] < treatment_all._df.shape[0]
+
+
+@pytest.mark.network
 class TestGenePanel:
     def test_panel_entity_id_exists(self, gene_panel_instance):
         bool_found = gene_panel_instance.check_entity_id()
@@ -100,6 +253,56 @@ class TestGenePanel:
 
     def test_panel_column_count(self, gene_panel_instance):
         assert gene_panel_instance._df.shape[1] == 2
+
+
+# offline tests of the sample ID check (stub cBioPortal client)
+
+
+def _sample_stub(list_sample_ids, list_found=None, bool_fail=False):
+    """Return a stand-in SampleStudyData whose sample lookup finds ``list_found``."""
+
+    def fetch_samples(**kwargs):
+        if bool_fail:
+            raise ConnectionError("lookup failed")
+        samples = [
+            SimpleNamespace(sampleId=i, patientId=i[:9]) for i in list_found or []
+        ]
+        return SimpleNamespace(result=lambda: samples)
+
+    return SimpleNamespace(
+        study_id="study",
+        list_sample_ids=list_sample_ids,
+        _dict_sample2patient=None,
+        _cbioportal=SimpleNamespace(
+            Samples=SimpleNamespace(fetchSamplesUsingPOST=fetch_samples)
+        ),
+    )
+
+
+class TestCheckSampleIds:
+    def test_no_filter_returns_none(self):
+        stub = _sample_stub(None)
+        assert cbioportal.SampleStudyData.check_sample_ids(stub) is None
+
+    def test_partial_missing_warns(self, caplog):
+        stub = _sample_stub(["P-0000001-T01", "P-0000002-T01"], ["P-0000001-T01"])
+        with caplog.at_level(logging.WARNING, logger="mkt.databases.cbioportal"):
+            list_out = cbioportal.SampleStudyData.check_sample_ids(stub)
+        assert list_out == ["P-0000001-T01"]
+        assert "1 of 2 sample IDs not found" in caplog.text
+        assert stub._dict_sample2patient == {"P-0000001-T01": "P-0000001"}
+
+    def test_all_missing_raises(self):
+        stub = _sample_stub(["P-0000001-T01"], [])
+        with pytest.raises(ValueError, match="None of the 1 sample IDs"):
+            cbioportal.SampleStudyData.check_sample_ids(stub)
+
+    def test_lookup_failure_returns_requested(self, caplog):
+        stub = _sample_stub(["P-0000001-T01", "P-0000001-T01"], bool_fail=True)
+        with caplog.at_level(logging.WARNING, logger="mkt.databases.cbioportal"):
+            list_out = cbioportal.SampleStudyData.check_sample_ids(stub)
+        assert list_out == ["P-0000001-T01"]
+        assert "unchecked" in caplog.text
 
 
 # offline tests of the kinase missense mutation helpers (no cBioPortal client)
