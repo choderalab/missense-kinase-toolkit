@@ -119,6 +119,21 @@ def clinical_sample_instances(list_sample_ids):
 
 
 @pytest.fixture(scope="module")
+def treatment_sample_instance():
+    """Query LGG UCSF 2014 treatments for the whole study and a few samples once."""
+    config.set_cbioportal_instance("www.cbioportal.org")
+    config.set_output_dir(".")
+    treatment_all = cbioportal.Treatment(study_id="lgg_ucsf_2014")
+    if treatment_all._df is None or treatment_all._df.empty:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    list_ids = treatment_all._df["samples_sampleId"].drop_duplicates()[:3].tolist()
+    instance = cbioportal.Treatment(study_id="lgg_ucsf_2014", list_sample_ids=list_ids)
+    if instance._df is None:
+        pytest.skip("cBioPortal unavailable; skipping live sample-filter tests")
+    return treatment_all, instance, list_ids
+
+
+@pytest.fixture(scope="module")
 def gene_panel_instance():
     """Query IMPACT341 gene panel once."""
     config.set_cbioportal_instance("www.cbioportal.org")
@@ -217,6 +232,11 @@ class TestSampleFilter:
         _, patient = clinical_sample_instances
         set_patients = set(patient._dict_sample2patient.values())
         assert set(patient._df["patientId"]) == set_patients
+
+    def test_treatment_restricted(self, treatment_sample_instance):
+        treatment_all, instance, list_ids = treatment_sample_instance
+        assert set(instance._df["samples_sampleId"]) == set(list_ids)
+        assert instance._df.shape[0] < treatment_all._df.shape[0]
 
 
 @pytest.mark.network

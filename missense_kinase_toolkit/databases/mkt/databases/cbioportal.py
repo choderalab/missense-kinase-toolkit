@@ -1751,7 +1751,7 @@ class KinaseMissenseMutations(Mutations):
 
 
 @dataclass
-class Treatment(StudyData):
+class Treatment(SampleStudyData):
     """Class to get treatment information from a cBioPortal study."""
 
     list_col_explode: list[str] | None = field(default_factory=lambda: ["samples"])
@@ -1772,10 +1772,21 @@ class Treatment(StudyData):
                 objects if successful, otherwise None.
 
         """
+        list_ids = self.check_sample_ids()
+        if list_ids is None:
+            study_view_filter: dict = {"studyIds": [self.study_id]}
+        else:
+            study_view_filter = {
+                "sampleIdentifiers": [
+                    {"studyId": self.study_id, "sampleId": sample_id}
+                    for sample_id in list_ids
+                ]
+            }
+        study_view_filter["tiersBooleanMap"] = {}
         try:
             # TODO: add incremental error handling beyond missing study
             treatment = self._cbioportal.Treatments.getAllSampleTreatmentsUsingPOST(
-                studyViewFilter={"studyIds": [self.study_id], "tiersBooleanMap": {}}
+                studyViewFilter=study_view_filter
             ).result()
         except Exception as e:
             logger.error(f"Error retrieving treatments for study {self.study_id}: {e}")
