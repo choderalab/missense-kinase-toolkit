@@ -139,6 +139,39 @@ class cBioPortal(APIKeySwaggerClient):
         """Get cBioPortal API object."""
         return self._cbioportal
 
+    def check_study_treatments(self, study_id: str) -> bool | None:
+        """Check whether the instance holds sample treatment data for a study.
+
+        Parameters
+        ----------
+        study_id : str
+            cBioPortal study ID.
+
+        Returns
+        -------
+        bool | None
+            True or False as the instance reports it; None if the client is
+            unavailable, the query fails or the answer is empty.
+        """
+        if self._cbioportal is None:
+            logger.warning(
+                f"No cBioPortal client; could not check treatment data for {study_id}."
+            )
+            return None
+        try:
+            bool_out = (
+                self._cbioportal.Treatments.getContainsSampleTreatmentDataUsingPOST(
+                    studyIds=[study_id]
+                ).result()
+            )
+        except Exception as e:
+            logger.warning(f"Error checking treatment data for study {study_id}: {e}")
+            return None
+        # an empty answer is unknown, not "no treatments"
+        if bool_out is None:
+            return None
+        return bool(bool_out)
+
 
 @dataclass
 class cBioPortalQuery(cBioPortal):
@@ -1763,15 +1796,24 @@ class Treatment(SampleStudyData):
         super().__post_init__()
 
     def query_sub_api(self) -> list | None:
-        """Get mutations cBioPortal data.
+        """Get treatment cBioPortal data.
 
         Returns
         -------
         list | None
-            cBioPortal data as list of Abstract Base Classes
-                objects if successful, otherwise None.
+            cBioPortal data as list of Abstract Base Classes objects if
+                successful; None if the query fails or the study has no
+                treatment data (:meth:`check_study_treatments`).
 
         """
+        # for a study without treatment data the endpoint below ignores the study
+        # filter and returns every study's treatments, so check first
+        if self.check_study_treatments(self.study_id) is False:
+            logger.warning(
+                f"Study {self.study_id} has no treatment data in cBioPortal "
+                f"instance {self.instance}."
+            )
+            return None
         list_ids = self.check_sample_ids()
         if list_ids is None:
             study_view_filter: dict = {"studyIds": [self.study_id]}
