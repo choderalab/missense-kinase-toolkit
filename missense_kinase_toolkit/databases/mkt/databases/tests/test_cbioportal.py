@@ -167,6 +167,11 @@ class TestCBioPortalClient:
         )
         assert status == "UP"
 
+    def test_study_treatments_checked(self, cbioportal_instance):
+        # lgg_ucsf_2014 has a treatment timeline; msk_impact_2017 has none
+        assert cbioportal_instance.check_study_treatments("lgg_ucsf_2014") is True
+        assert cbioportal_instance.check_study_treatments("msk_impact_2017") is False
+
 
 @pytest.mark.network
 class TestMutations:
@@ -277,6 +282,70 @@ def _sample_stub(list_sample_ids, list_found=None, bool_fail=False):
             Samples=SimpleNamespace(fetchSamplesUsingPOST=fetch_samples)
         ),
     )
+
+
+def _treatment_stub(bool_contains=None, bool_fail=False, bool_client=True):
+    """Return a stand-in client whose treatment-data check answers ``bool_contains``."""
+
+    def contains(**kwargs):
+        if bool_fail:
+            raise ConnectionError("check failed")
+        return SimpleNamespace(result=lambda: bool_contains)
+
+    def fetch_treatments(**kwargs):
+        return SimpleNamespace(result=lambda: ["all studies"])
+
+    client = SimpleNamespace(
+        Treatments=SimpleNamespace(
+            getContainsSampleTreatmentDataUsingPOST=contains,
+            getAllSampleTreatmentsUsingPOST=fetch_treatments,
+        )
+    )
+    stub = SimpleNamespace(
+        study_id="study",
+        instance="instance",
+        list_sample_ids=None,
+        _cbioportal=client if bool_client else None,
+    )
+    stub.check_study_treatments = (
+        lambda study_id: cbioportal.cBioPortal.check_study_treatments(stub, study_id)
+    )
+    stub.check_sample_ids = lambda: None
+    return stub
+
+
+class TestCheckStudyTreatments:
+    @pytest.mark.parametrize("bool_contains", [True, False])
+    def test_returns_the_answer(self, bool_contains):
+        stub = _treatment_stub(bool_contains)
+        bool_out = cbioportal.cBioPortal.check_study_treatments(stub, "study")
+        assert bool_out is bool_contains
+
+    def test_failed_query_returns_none(self, caplog):
+        stub = _treatment_stub(bool_fail=True)
+        with caplog.at_level(logging.WARNING, logger="mkt.databases.cbioportal"):
+            assert cbioportal.cBioPortal.check_study_treatments(stub, "study") is None
+        assert "Error checking treatment data" in caplog.text
+
+    def test_empty_answer_returns_none(self):
+        stub = _treatment_stub(None)
+        assert cbioportal.cBioPortal.check_study_treatments(stub, "study") is None
+
+    def test_no_client_returns_none(self):
+        stub = _treatment_stub(bool_client=False)
+        assert cbioportal.cBioPortal.check_study_treatments(stub, "study") is None
+
+    def test_study_without_treatments_queries_nothing(self, caplog):
+        # the treatments endpoint would return every study's rows here
+        stub = _treatment_stub(False)
+        with caplog.at_level(logging.WARNING, logger="mkt.databases.cbioportal"):
+            assert cbioportal.Treatment.query_sub_api(stub) is None
+        assert "has no treatment data" in caplog.text
+
+    @pytest.mark.parametrize("bool_contains", [True, None])
+    def test_study_with_or_unchecked_treatments_is_queried(self, bool_contains):
+        stub = _treatment_stub(bool_contains)
+        assert cbioportal.Treatment.query_sub_api(stub) == ["all studies"]
 
 
 class TestCheckSampleIds:
